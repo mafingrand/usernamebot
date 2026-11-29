@@ -548,7 +548,11 @@ async def del_cmd(m: Message, command: CommandObject):
         count = min(int(arg), 100)
         ids += [m.message_id - k for k in range(1, count + 1)]
     else:
-        await notice(m, "Ответь командой /del на сообщение или напиши /del 10 (удалить последние 10).")
+        await notice(
+            m,
+            "Ответь командой /del на сообщение "
+            "или напиши /del 10.",
+        )
         return
     await delete_ids(m, ids)
 
@@ -562,4 +566,4 @@ async def purge_cmd(m: Message):
         await notice(m, "Это могут только админы с правом удаления сообщений.")
         return
     if not m.reply_to_message:
-        await notice(m, "Ответь командой
+        await
