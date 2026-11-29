@@ -3,13 +3,16 @@ import json
 import os
 import random
 import re
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
+    ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -150,7 +153,8 @@ async def start(m: Message):
         "Привет! Я ищу свободные юзернеймы.\n\nВыбери длину или «Красивые» "
         "(палиндромы, повторы, с цифрами и _).\n\n"
         "В группе я запоминаю слова и раз в 30 сообщений пишу что-нибудь сам. "
-        "/say — сказать сейчас, /forget — стереть память (для админов).",
+        "/say — сказать сейчас, /forget — стереть память (для админов).\n"
+        "Модерация (для админов): /kick, /ban, /mute, /unban, /unmute — ответом на сообщение или с @username.",
         reply_markup=keyboard(),
     )
 
@@ -191,6 +195,7 @@ def load_memory():
 
 
 def save_memory():
+    save_users()
     try:
         tmp = MEMORY_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -252,12 +257,155 @@ async def forget(m: Message):
     await m.answer("🧹 Всё забыл.")
 
 
+# ---------- модерация: /kick /ban /mute /unban /unmute ----------
+USERS_FILE = "users.json"
+known_users: dict[str, dict[str, int]] = {}   # id чата -> {username: id пользователя}
+
+
+def load_users():
+    global known_users
+    try:
+        with open(USERS_FILE, encoding="utf-8") as f:
+            known_users = json.load(f)
+    except Exception:
+        known_users = {}
+
+
+def save_users():
+    try:
+        tmp = USERS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(known_users, f, ensure_ascii=False)
+        os.replace(tmp, USERS_FILE)
+    except Exception:
+        pass
+
+
+def remember_user(chat_id: str, user):
+    """Запоминаем @username -> id, чтобы потом находить человека по нику."""
+    if user and not user.is_bot and user.username:
+        known_users.setdefault(chat_id, {})[user.username.lower()] = user.id
+
+
+def resolve_target(m: Message, args: list[str]):
+    """Кого трогаем: ответ на сообщение или @username. Возвращает (id, имя, остальные аргументы)."""
+    cid = str(m.chat.id)
+    if m.reply_to_message and m.reply_to_message.from_user:
+        user = m.reply_to_message.from_user
+        remember_user(cid, user)
+        return user.id, user.full_name, args
+    if args and args[0].startswith("@"):
+        name = args[0][1:].lower()
+        uid = known_users.get(cid, {}).get(name)
+        if uid:
+            return uid, "@" + name, args[1:]
+    return None
+
+
+async def moderate(m: Message, command: CommandObject, action: str):
+    if m.chat.type not in ("group", "supergroup"):
+        await m.answer("Эта команда работает только в группах.")
+        return
+    if not m.from_user:
+        return
+    bot = m.bot
+    caller = await bot.get_chat_member(m.chat.id, m.from_user.id)
+    allowed = caller.status == "creator" or (
+        caller.status == "administrator" and getattr(caller, "can_restrict_members", False)
+    )
+    if not allowed:
+        await m.answer("Это могут только админы с правом блокировки участников.")
+        return
+
+    target = resolve_target(m, (command.args or "").split())
+    if not target:
+        await m.answer(
+            f"Не понял, кого. Ответь командой на сообщение человека или напиши /{action} @username "
+            "(бот должен был видеть, как этот человек писал в чате)."
+        )
+        return
+    uid, name, rest = target
+    if uid == bot.id:
+        await m.answer("Себя я не трогаю 🙂")
+        return
+
+    try:
+        member = await bot.get_chat_member(m.chat.id, uid)
+        if member.status in ("creator", "administrator") and action in ("kick", "ban", "mute"):
+            await m.answer("Админов я трогать не могу.")
+            return
+
+        if action == "kick":
+            await bot.ban_chat_member(m.chat.id, uid)
+            await bot.unban_chat_member(m.chat.id, uid, only_if_banned=True)
+            await m.answer(f"👢 {name} выгнан (вернуться сможет по ссылке).")
+        elif action == "ban":
+            await bot.ban_chat_member(m.chat.id, uid)
+            await m.answer(f"🔨 {name} забанен.")
+        elif action == "unban":
+            await bot.unban_chat_member(m.chat.id, uid, only_if_banned=True)
+            await m.answer(f"✅ {name} разбанен.")
+        elif action == "mute":
+            minutes = int(rest[0]) if rest and rest[0].isdigit() else None
+            until = datetime.now(timezone.utc) + timedelta(minutes=minutes) if minutes else None
+            no = dict(
+                can_send_messages=False, can_send_audios=False, can_send_documents=False,
+                can_send_photos=False, can_send_videos=False, can_send_video_notes=False,
+                can_send_voice_notes=False, can_send_polls=False,
+                can_send_other_messages=False, can_add_web_page_previews=False,
+            )
+            await bot.restrict_chat_member(
+                m.chat.id, uid, permissions=ChatPermissions(**no), until_date=until
+            )
+            how = f"на {minutes} мин." if minutes else "навсегда (снять: /unmute)"
+            await m.answer(f"🔇 {name} в муте {how}")
+        elif action == "unmute":
+            chat = await bot.get_chat(m.chat.id)
+            perms = chat.permissions or ChatPermissions(
+                can_send_messages=True, can_send_other_messages=True,
+                can_add_web_page_previews=True, can_send_polls=True,
+            )
+            await bot.restrict_chat_member(m.chat.id, uid, permissions=perms)
+            await m.answer(f"🔊 {name} снова может писать.")
+    except (TelegramBadRequest, TelegramForbiddenError) as e:
+        await m.answer(
+            "Не получилось. Проверь, что бот админ в чате с правом «Блокировка участников».\n"
+            f"Ответ Telegram: {getattr(e, 'message', e)}"
+        )
+
+
+@dp.message(Command("kick"))
+async def kick_cmd(m: Message, command: CommandObject):
+    await moderate(m, command, "kick")
+
+
+@dp.message(Command("ban"))
+async def ban_cmd(m: Message, command: CommandObject):
+    await moderate(m, command, "ban")
+
+
+@dp.message(Command("unban"))
+async def unban_cmd(m: Message, command: CommandObject):
+    await moderate(m, command, "unban")
+
+
+@dp.message(Command("mute"))
+async def mute_cmd(m: Message, command: CommandObject):
+    await moderate(m, command, "mute")
+
+
+@dp.message(Command("unmute"))
+async def unmute_cmd(m: Message, command: CommandObject):
+    await moderate(m, command, "unmute")
+
+
 @dp.message(F.text & ~F.text.startswith("/") & F.chat.type.in_({"group", "supergroup"}))
 async def chat_learn(m: Message):
     global unsaved
     if not m.from_user or m.from_user.is_bot:
         return
     cid = str(m.chat.id)
+    remember_user(cid, m.from_user)
     learn(cid, m.text)
     unsaved += 1
     if unsaved >= SAVE_EVERY:
@@ -279,6 +427,7 @@ async def main():
     if not TOKEN:
         raise SystemExit("Задай переменную окружения BOT_TOKEN")
     load_memory()
+    load_users()
     # мини-сервер: хостингам (Koyeb и т.п.) нужен открытый порт для проверки
     app = web.Application()
     app.router.add_get("/", health)
