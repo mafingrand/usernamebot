@@ -1,12 +1,15 @@
 import asyncio
 import os
 import random
+import time
+from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -23,6 +26,13 @@ MAX_TRIES = 400       # максимум проверок за один запр
 CONCURRENCY = 8       # параллельных проверок (не ставь много — будут лимиты)
 
 sem = asyncio.Semaphore(CONCURRENCY)
+
+# --- генерация картинок (Pollinations) ---
+POLLINATIONS_KEY = os.getenv("POLLINATIONS_KEY")  # необязательно, ключ с enter.pollinations.ai
+IMG_COOLDOWN = 15            # секунд между картинками от одного человека
+img_semaphore = asyncio.Semaphore(2)   # не больше 2 генераций одновременно
+waiting_img: set[int] = set()          # кто сейчас должен прислать описание
+last_img: dict[int, float] = {}        # когда человек последний раз генерировал
 
 
 # ---------- генерация ----------
@@ -136,6 +146,7 @@ def keyboard(again: str | None = None) -> InlineKeyboardMarkup:
         ],
         [InlineKeyboardButton(text="🔤 Искать без символов", callback_data="find:letters")],
         [InlineKeyboardButton(text="✨ Красивые", callback_data="find:pretty")],
+        [InlineKeyboardButton(text="🎨 Создать картинку (ИИ)", callback_data="img")],
     ]
     if again:
         rows.insert(0, [InlineKeyboardButton(text="🔄 Ещё", callback_data=f"find:{again}")])
@@ -166,6 +177,65 @@ async def find(c: CallbackQuery):
     await c.message.edit_text(text, parse_mode="HTML", reply_markup=keyboard(mode))
 
 
+# ---------- картинки через Pollinations ----------
+async def generate_image(prompt: str):
+    """Возвращает байты картинки или None."""
+    safe = quote(prompt[:400])
+    if POLLINATIONS_KEY:
+        url = f"https://gen.pollinations.ai/image/{safe}?key={POLLINATIONS_KEY}&width=1024&height=1024"
+    else:
+        url = f"https://image.pollinations.ai/prompt/{safe}?width=1024&height=1024&nologo=true"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=120)) as r:
+                if r.status != 200 or "image" not in r.headers.get("content-type", ""):
+                    return None
+                return await r.read()
+    except Exception:
+        return None
+
+
+async def make_picture(m: Message, prompt: str):
+    uid = m.from_user.id
+    wait = IMG_COOLDOWN - (time.time() - last_img.get(uid, 0))
+    if wait > 0:
+        await m.answer(f"⏳ Подожди {int(wait) + 1} сек. и попробуй снова.")
+        return
+    last_img[uid] = time.time()
+    status = await m.answer("🎨 Рисую, это может занять до минуты...")
+    async with img_semaphore:
+        data = await generate_image(prompt)
+    if data:
+        await m.answer_photo(BufferedInputFile(data, "image.jpg"), caption=prompt[:200])
+        await status.delete()
+    else:
+        await status.edit_text("😕 Не получилось (сервис занят или лимит). Попробуй позже.")
+
+
+@dp.callback_query(F.data == "img")
+async def img_button(c: CallbackQuery):
+    waiting_img.add(c.from_user.id)
+    await c.answer()
+    await c.message.answer("✍️ Напиши, что нарисовать (лучше на английском, так точнее).")
+
+
+@dp.message(Command("img"))
+async def img_command(m: Message):
+    prompt = (m.text or "").partition(" ")[2].strip()
+    if not prompt:
+        waiting_img.add(m.from_user.id)
+        await m.answer("✍️ Напиши, что нарисовать.")
+        return
+    await make_picture(m, prompt)
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def text_prompt(m: Message):
+    if m.from_user.id in waiting_img:
+        waiting_img.discard(m.from_user.id)
+        await make_picture(m, m.text.strip())
+
+
 async def health(request):
     return web.Response(text="ok")
 
@@ -184,3 +254,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
