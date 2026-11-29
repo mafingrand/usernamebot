@@ -155,7 +155,7 @@ async def start(m: Message):
         "В группе я запоминаю слова и раз в 30 сообщений пишу что-нибудь сам. "
         "/say — сказать сейчас, /forget — стереть память (для админов).\n"
         "Модерация (для админов): /kick, /ban, /mute, /unban, /unmute — ответом на сообщение или с @username.\n"
-        "Стикер из ЛС → в чат: напиши /setchat в нужной группе, потом кидай стикеры мне в личку.",
+        "Из ЛС в чат: напиши /setchat в нужной группе, потом присылай мне в личку текст, фото, гифки или стикеры.",
         reply_markup=keyboard(),
     )
 
@@ -258,10 +258,11 @@ async def forget(m: Message):
     await m.answer("🧹 Всё забыл.")
 
 
-# ---------- стикеры из ЛС -> в выбранный чат ----------
+# ---------- всё из ЛС (текст, фото, гифки, стикеры...) -> в выбранный чат ----------
 SETTINGS_FILE = "settings.json"
 settings: dict = {}
-# Кому можно пересылать (id через запятую). Пусто = всем. Свой id: команда /myid в ЛС бота.
+# Кому можно пересылать: id через запятую. Плюс всегда тот админ, кто сделал /setchat.
+# Свой id: команда /myid в ЛС бота.
 ALLOWED_USERS = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x.isdigit()}
 
 
@@ -307,29 +308,41 @@ async def setchat(m: Message):
         await m.answer("Это могут только админы.")
         return
     settings["target_chat"] = m.chat.id
+    settings["owner"] = m.from_user.id   # только он (и ALLOWED_USERS) сможет слать из ЛС
     save_settings()
     await m.answer(
-        "✅ Теперь стикеры из ЛС бота будут приходить сюда.\n"
+        "✅ Теперь всё, что ты пришлёшь мне в личку (текст, фото, гифки, стикеры), будет приходить сюда.\n"
         f"Id чата: {m.chat.id}\n"
         "Чтобы настройка не пропадала после перезапуска, добавь в Render переменную "
         f"TARGET_CHAT_ID со значением {m.chat.id}."
     )
 
 
-@dp.message(F.sticker & (F.chat.type == "private"))
-async def sticker_to_chat(m: Message):
-    if ALLOWED_USERS and m.from_user.id not in ALLOWED_USERS:
-        await m.answer("Тебе нельзя пересылать стикеры в чат.")
+@dp.message(F.chat.type == "private")
+async def private_to_chat(m: Message):
+    if m.text and m.text.startswith("/"):
+        return  # команды обрабатываются отдельно
+    allowed = set(ALLOWED_USERS)
+    if settings.get("owner"):
+        allowed.add(settings["owner"])
+    if m.from_user.id not in allowed:
+        await m.answer(
+            "Пересылка в чат отключена для тебя. Владелец должен добавить твой id "
+            "в переменную ALLOWED_USERS (узнать id: /myid)."
+        )
         return
     chat_id = target_chat()
     if not chat_id:
         await m.answer("Чат не выбран. Добавь меня в группу и напиши там /setchat.")
         return
     try:
-        await m.bot.send_sticker(chat_id, m.sticker.file_id)
+        await m.copy_to(chat_id)   # копирует любое сообщение без пометки «переслано»
         await m.answer("✅ Отправил в чат.")
     except (TelegramBadRequest, TelegramForbiddenError):
-        await m.answer("Не получилось. Проверь, что я всё ещё в этом чате и могу там писать.")
+        await m.answer(
+            "Не получилось. Проверь, что я в этом чате и могу там писать, "
+            "и что такой тип сообщения можно копировать."
+        )
 
 
 # ---------- модерация: /kick /ban /mute /unban /unmute ----------
