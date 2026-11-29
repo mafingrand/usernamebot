@@ -155,6 +155,7 @@ async def start(m: Message):
         "В группе я запоминаю слова и раз в 30 сообщений пишу что-нибудь сам. "
         "/say — сказать сейчас, /forget — стереть память (для админов).\n"
         "Модерация (для админов): /kick, /ban, /mute, /unban, /unmute — ответом на сообщение или с @username.\n"
+        "Удаление (для админов): /del ответом на сообщение, /del 10 — последние 10, /purge ответом — всё от этого сообщения.\n"
         "Из ЛС в чат: напиши /setchat в нужной группе, потом присылай мне в личку текст, фото, гифки или стикеры.",
         reply_markup=keyboard(),
     )
@@ -487,45 +488,78 @@ async def unmute_cmd(m: Message, command: CommandObject):
     await moderate(m, command, "unmute")
 
 
-@dp.message(F.text & ~F.text.startswith("/") & F.chat.type.in_({"group", "supergroup"}))
-async def chat_learn(m: Message):
-    global unsaved
-    if not m.from_user or m.from_user.is_bot:
+# ---------- удаление сообщений: /del и /purge ----------
+bg_tasks: set = set()
+
+
+async def notice(m: Message, text: str):
+    """Короткое уведомление, которое само исчезает через 5 секунд."""
+    msg = await m.answer(text)
+
+    async def remove_later():
+        await asyncio.sleep(5)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+
+    task = asyncio.create_task(remove_later())
+    bg_tasks.add(task)
+    task.add_done_callback(bg_tasks.discard)
+
+
+async def can_delete(m: Message) -> bool:
+    if m.chat.type not in ("group", "supergroup") or not m.from_user:
+        return False
+    member = await m.bot.get_chat_member(m.chat.id, m.from_user.id)
+    return member.status == "creator" or (
+        member.status == "administrator" and getattr(member, "can_delete_messages", False)
+    )
+
+
+async def delete_ids(m: Message, ids: list[int]) -> bool:
+    ids = sorted({i for i in ids if i > 0})
+    try:
+        for k in range(0, len(ids), 100):
+            await m.bot.delete_messages(m.chat.id, ids[k:k + 100])
+        return True
+    except (TelegramBadRequest, TelegramForbiddenError) as e:
+        await notice(
+            m,
+            "Не получилось удалить. Сделай бота админом с правом «Удаление сообщений».\n"
+            f"Ответ Telegram: {getattr(e, 'message', e)}",
+        )
+        return False
+
+
+@dp.message(Command("del"))
+async def del_cmd(m: Message, command: CommandObject):
+    if m.chat.type not in ("group", "supergroup"):
+        await m.answer("Эта команда работает только в группах.")
         return
-    cid = str(m.chat.id)
-    remember_user(cid, m.from_user)
-    learn(cid, m.text)
-    unsaved += 1
-    if unsaved >= SAVE_EVERY:
-        unsaved = 0
-        await asyncio.to_thread(save_memory)
-    counters[cid] = counters.get(cid, 0) + 1
-    if counters[cid] >= REPLY_EVERY:
-        counters[cid] = 0
-        phrase = generate(cid)
-        if phrase:
-            await m.answer(phrase)
+    if not await can_delete(m):
+        await notice(m, "Это могут только админы с правом удаления сообщений.")
+        return
+    arg = (command.args or "").strip()
+    ids = [m.message_id]
+    if m.reply_to_message:
+        ids.append(m.reply_to_message.message_id)
+    elif arg.isdigit() and int(arg) > 0:
+        count = min(int(arg), 100)
+        ids += [m.message_id - k for k in range(1, count + 1)]
+    else:
+        await notice(m, "Ответь командой /del на сообщение или напиши /del 10 (удалить последние 10).")
+        return
+    await delete_ids(m, ids)
 
 
-async def health(request):
-    return web.Response(text="ok")
-
-
-async def main():
-    if not TOKEN:
-        raise SystemExit("Задай переменную окружения BOT_TOKEN")
-    load_memory()
-    load_users()
-    load_settings()
-    # мини-сервер: хостингам (Koyeb и т.п.) нужен открытый порт для проверки
-    app = web.Application()
-    app.router.add_get("/", health)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8000"))).start()
-    await dp.start_polling(Bot(TOKEN))
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-    
+@dp.message(Command("purge"))
+async def purge_cmd(m: Message):
+    if m.chat.type not in ("group", "supergroup"):
+        await m.answer("Эта команда работает только в группах.")
+        return
+    if not await can_delete(m):
+        await notice(m, "Это могут только админы с правом удаления сообщений.")
+        return
+    if not m.reply_to_message:
+        await notice(m, "Ответь командой
