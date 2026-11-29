@@ -566,4 +566,54 @@ async def purge_cmd(m: Message):
         await notice(m, "Это могут только админы с правом удаления сообщений.")
         return
     if not m.reply_to_message:
-        await
+                await notice(
+            m,
+            "Ответь командой /purge на сообщение, "
+            "с которого начать удаление.",
+        )
+        return
+    first = max(m.reply_to_message.message_id, m.message_id - 199)
+    if await delete_ids(m, list(range(first, m.message_id + 1))):
+        await notice(m, "🧹 Удалено.")
+
+
+@dp.message(F.text & ~F.text.startswith("/") & F.chat.type.in_({"group", "supergroup"}))
+async def chat_learn(m: Message):
+    global unsaved
+    if not m.from_user or m.from_user.is_bot:
+        return
+    cid = str(m.chat.id)
+    remember_user(cid, m.from_user)
+    learn(cid, m.text)
+    unsaved += 1
+    if unsaved >= SAVE_EVERY:
+        unsaved = 0
+        await asyncio.to_thread(save_memory)
+    counters[cid] = counters.get(cid, 0) + 1
+    if counters[cid] >= REPLY_EVERY:
+        counters[cid] = 0
+        phrase = generate(cid)
+        if phrase:
+            await m.answer(phrase)
+
+
+async def health(request):
+    return web.Response(text="ok")
+
+
+async def main():
+    if not TOKEN:
+        raise SystemExit("Задай переменную окружения BOT_TOKEN")
+    load_memory()
+    load_users()
+    load_settings()
+    app = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8000"))).start()
+    await dp.start_polling(Bot(TOKEN))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
