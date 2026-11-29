@@ -1,15 +1,14 @@
 import asyncio
+import json
 import os
 import random
-import time
-from urllib.parse import quote
+import re
 
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -26,14 +25,6 @@ MAX_TRIES = 400       # максимум проверок за один запр
 CONCURRENCY = 8       # параллельных проверок (не ставь много — будут лимиты)
 
 sem = asyncio.Semaphore(CONCURRENCY)
-
-# --- генерация картинок (Pollinations) ---
-POLLINATIONS_KEY = os.getenv("POLLINATIONS_KEY")  # необязательно, ключ с enter.pollinations.ai
-IMG_COOLDOWN = 15            # секунд между картинками от одного человека
-img_semaphore = asyncio.Semaphore(2)   # не больше 2 генераций одновременно
-waiting_img: set[int] = set()          # кто сейчас должен прислать описание
-last_img: dict[int, float] = {}        # когда человек последний раз генерировал
-
 
 # ---------- генерация ----------
 def gen_pronounceable(length: int) -> str:
@@ -146,7 +137,6 @@ def keyboard(again: str | None = None) -> InlineKeyboardMarkup:
         ],
         [InlineKeyboardButton(text="🔤 Искать без символов", callback_data="find:letters")],
         [InlineKeyboardButton(text="✨ Красивые", callback_data="find:pretty")],
-        [InlineKeyboardButton(text="🎨 Создать картинку (ИИ)", callback_data="img")],
     ]
     if again:
         rows.insert(0, [InlineKeyboardButton(text="🔄 Ещё", callback_data=f"find:{again}")])
@@ -158,7 +148,9 @@ def keyboard(again: str | None = None) -> InlineKeyboardMarkup:
 async def start(m: Message):
     await m.answer(
         "Привет! Я ищу свободные юзернеймы.\n\nВыбери длину или «Красивые» "
-        "(палиндромы, повторы, с цифрами и _).",
+        "(палиндромы, повторы, с цифрами и _).\n\n"
+        "В группе я запоминаю слова и раз в 30 сообщений пишу что-нибудь сам. "
+        "/say — сказать сейчас, /forget — стереть память (для админов).",
         reply_markup=keyboard(),
     )
 
@@ -177,63 +169,106 @@ async def find(c: CallbackQuery):
     await c.message.edit_text(text, parse_mode="HTML", reply_markup=keyboard(mode))
 
 
-# ---------- картинки через Pollinations ----------
-async def generate_image(prompt: str):
-    """Возвращает байты картинки или None."""
-    safe = quote(prompt[:400])
-    if POLLINATIONS_KEY:
-        url = f"https://gen.pollinations.ai/image/{safe}?key={POLLINATIONS_KEY}&width=1024&height=1024"
-    else:
-        url = f"https://image.pollinations.ai/prompt/{safe}?width=1024&height=1024&nologo=true"
+# ---------- «сглыпа»: учится у чата и иногда пишет ----------
+REPLY_EVERY = 30            # писать раз в столько сообщений от других людей
+MEMORY_FILE = "memory.json"
+SAVE_EVERY = 20             # как часто сохранять память на диск
+START, END, SEP = "\x02", "\x03", "\t"
+URL_RE = re.compile(r"https?://\S+|t\.me/\S+|@\w+")
+
+memory: dict[str, dict[str, list[str]]] = {}   # id чата -> цепочка слов
+counters: dict[str, int] = {}                  # id чата -> сообщений с прошлой фразы
+unsaved = 0
+
+
+def load_memory():
+    global memory
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=120)) as r:
-                if r.status != 200 or "image" not in r.headers.get("content-type", ""):
-                    return None
-                return await r.read()
+        with open(MEMORY_FILE, encoding="utf-8") as f:
+            memory = json.load(f)
     except Exception:
+        memory = {}
+
+
+def save_memory():
+    try:
+        tmp = MEMORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(memory, f, ensure_ascii=False)
+        os.replace(tmp, MEMORY_FILE)
+    except Exception:
+        pass
+
+
+def learn(chat_id: str, text: str):
+    words = URL_RE.sub("", text).lower().split()
+    if not words or len(words) > 80:
+        return
+    tokens = [START, START] + words + [END]
+    chain = memory.setdefault(chat_id, {})
+    for i in range(len(tokens) - 2):
+        options = chain.setdefault(tokens[i] + SEP + tokens[i + 1], [])
+        if len(options) < 40:
+            options.append(tokens[i + 2])
+
+
+def generate(chat_id: str):
+    chain = memory.get(chat_id)
+    if not chain:
         return None
+    for _ in range(8):
+        a = b = START
+        out = []
+        while len(out) < 25:
+            options = chain.get(a + SEP + b)
+            if not options:
+                break
+            word = random.choice(options)
+            if word == END:
+                break
+            out.append(word)
+            a, b = b, word
+        if out:
+            return " ".join(out)
+    return None
 
 
-async def make_picture(m: Message, prompt: str):
-    uid = m.from_user.id
-    wait = IMG_COOLDOWN - (time.time() - last_img.get(uid, 0))
-    if wait > 0:
-        await m.answer(f"⏳ Подожди {int(wait) + 1} сек. и попробуй снова.")
+@dp.message(Command("say"))
+async def say(m: Message):
+    phrase = generate(str(m.chat.id))
+    await m.answer(phrase or "Пока мало слов, я ещё учусь 🙂")
+
+
+@dp.message(Command("forget"))
+async def forget(m: Message):
+    if m.chat.type != "private":
+        member = await m.bot.get_chat_member(m.chat.id, m.from_user.id)
+        if member.status not in ("administrator", "creator"):
+            await m.answer("Стереть память могут только админы.")
+            return
+    memory.pop(str(m.chat.id), None)
+    counters.pop(str(m.chat.id), None)
+    await asyncio.to_thread(save_memory)
+    await m.answer("🧹 Всё забыл.")
+
+
+@dp.message(F.text & ~F.text.startswith("/") & F.chat.type.in_({"group", "supergroup"}))
+async def chat_learn(m: Message):
+    global unsaved
+    if not m.from_user or m.from_user.is_bot:
         return
-    last_img[uid] = time.time()
-    status = await m.answer("🎨 Рисую, это может занять до минуты...")
-    async with img_semaphore:
-        data = await generate_image(prompt)
-    if data:
-        await m.answer_photo(BufferedInputFile(data, "image.jpg"), caption=prompt[:200])
-        await status.delete()
-    else:
-        await status.edit_text("😕 Не получилось (сервис занят или лимит). Попробуй позже.")
-
-
-@dp.callback_query(F.data == "img")
-async def img_button(c: CallbackQuery):
-    waiting_img.add(c.from_user.id)
-    await c.answer()
-    await c.message.answer("✍️ Напиши, что нарисовать (лучше на английском, так точнее).")
-
-
-@dp.message(Command("img"))
-async def img_command(m: Message):
-    prompt = (m.text or "").partition(" ")[2].strip()
-    if not prompt:
-        waiting_img.add(m.from_user.id)
-        await m.answer("✍️ Напиши, что нарисовать.")
-        return
-    await make_picture(m, prompt)
-
-
-@dp.message(F.text & ~F.text.startswith("/"))
-async def text_prompt(m: Message):
-    if m.from_user.id in waiting_img:
-        waiting_img.discard(m.from_user.id)
-        await make_picture(m, m.text.strip())
+    cid = str(m.chat.id)
+    learn(cid, m.text)
+    unsaved += 1
+    if unsaved >= SAVE_EVERY:
+        unsaved = 0
+        await asyncio.to_thread(save_memory)
+    counters[cid] = counters.get(cid, 0) + 1
+    if counters[cid] >= REPLY_EVERY:
+        counters[cid] = 0
+        phrase = generate(cid)
+        if phrase:
+            await m.answer(phrase)
 
 
 async def health(request):
@@ -243,6 +278,7 @@ async def health(request):
 async def main():
     if not TOKEN:
         raise SystemExit("Задай переменную окружения BOT_TOKEN")
+    load_memory()
     # мини-сервер: хостингам (Koyeb и т.п.) нужен открытый порт для проверки
     app = web.Application()
     app.router.add_get("/", health)
