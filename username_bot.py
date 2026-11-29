@@ -154,7 +154,8 @@ async def start(m: Message):
         "(палиндромы, повторы, с цифрами и _).\n\n"
         "В группе я запоминаю слова и раз в 30 сообщений пишу что-нибудь сам. "
         "/say — сказать сейчас, /forget — стереть память (для админов).\n"
-        "Модерация (для админов): /kick, /ban, /mute, /unban, /unmute — ответом на сообщение или с @username.",
+        "Модерация (для админов): /kick, /ban, /mute, /unban, /unmute — ответом на сообщение или с @username.\n"
+        "Стикер из ЛС → в чат: напиши /setchat в нужной группе, потом кидай стикеры мне в личку.",
         reply_markup=keyboard(),
     )
 
@@ -255,6 +256,80 @@ async def forget(m: Message):
     counters.pop(str(m.chat.id), None)
     await asyncio.to_thread(save_memory)
     await m.answer("🧹 Всё забыл.")
+
+
+# ---------- стикеры из ЛС -> в выбранный чат ----------
+SETTINGS_FILE = "settings.json"
+settings: dict = {}
+# Кому можно пересылать (id через запятую). Пусто = всем. Свой id: команда /myid в ЛС бота.
+ALLOWED_USERS = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x.isdigit()}
+
+
+def load_settings():
+    global settings
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            settings = json.load(f)
+    except Exception:
+        settings = {}
+
+
+def save_settings():
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(settings, f)
+    except Exception:
+        pass
+
+
+def target_chat():
+    """Куда слать стикеры: из /setchat или из переменной TARGET_CHAT_ID."""
+    if settings.get("target_chat"):
+        return settings["target_chat"]
+    try:
+        return int(os.getenv("TARGET_CHAT_ID", ""))
+    except ValueError:
+        return None
+
+
+@dp.message(Command("myid"))
+async def myid(m: Message):
+    await m.answer(f"Твой id: {m.from_user.id}\nId этого чата: {m.chat.id}")
+
+
+@dp.message(Command("setchat"))
+async def setchat(m: Message):
+    if m.chat.type not in ("group", "supergroup"):
+        await m.answer("Напиши эту команду в группе, куда нужно пересылать стикеры.")
+        return
+    member = await m.bot.get_chat_member(m.chat.id, m.from_user.id)
+    if member.status not in ("administrator", "creator"):
+        await m.answer("Это могут только админы.")
+        return
+    settings["target_chat"] = m.chat.id
+    save_settings()
+    await m.answer(
+        "✅ Теперь стикеры из ЛС бота будут приходить сюда.\n"
+        f"Id чата: {m.chat.id}\n"
+        "Чтобы настройка не пропадала после перезапуска, добавь в Render переменную "
+        f"TARGET_CHAT_ID со значением {m.chat.id}."
+    )
+
+
+@dp.message(F.sticker & (F.chat.type == "private"))
+async def sticker_to_chat(m: Message):
+    if ALLOWED_USERS and m.from_user.id not in ALLOWED_USERS:
+        await m.answer("Тебе нельзя пересылать стикеры в чат.")
+        return
+    chat_id = target_chat()
+    if not chat_id:
+        await m.answer("Чат не выбран. Добавь меня в группу и напиши там /setchat.")
+        return
+    try:
+        await m.bot.send_sticker(chat_id, m.sticker.file_id)
+        await m.answer("✅ Отправил в чат.")
+    except (TelegramBadRequest, TelegramForbiddenError):
+        await m.answer("Не получилось. Проверь, что я всё ещё в этом чате и могу там писать.")
 
 
 # ---------- модерация: /kick /ban /mute /unban /unmute ----------
@@ -428,6 +503,7 @@ async def main():
         raise SystemExit("Задай переменную окружения BOT_TOKEN")
     load_memory()
     load_users()
+    load_settings()
     # мини-сервер: хостингам (Koyeb и т.п.) нужен открытый порт для проверки
     app = web.Application()
     app.router.add_get("/", health)
